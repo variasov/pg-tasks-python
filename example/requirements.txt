@@ -1,7 +1,8 @@
+falcon==4.3.1
 psycopg==3.3.3
 pydantic==2.12.5
 pydantic-settings==2.13.1
 gevent~=25.9
-classic-db-tools==1.0.0
+classic-db-tools==3.3.0
 classic-health-checks==0.1.1
 classic-operations==0.3.4

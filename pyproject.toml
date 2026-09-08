@@ -1,13 +1,13 @@
 [build-system]
 requires = [
-    "setuptools >= 40.6.0",
+    "setuptools",
     "wheel"
 ]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pg-tasks"
-version = "0.0.4"
+version = "0.1.0"
 authors = [
     {name = "Sergei Variasov", email = "variasov@gmail.com"},
 ]
@@ -29,16 +29,65 @@ where = ["sources"]
 
 [dependency-groups]
 dev = [
-    "ruff>=0.15.4",
-    "pytest~=9.0",
-    "psycopg~=3.3",
-    "pytest==9.0.2",
-    "classic-db-tools~=1.0",
-    "classic-operations",
-    "classic-scenarios",
-    "classic-components",
-    "classic-health-checks~=0.1",
-    "pydantic",
-    "pydantic_settings",
-    "gevent~=25.9",
+    "ruff>=0.16.1",
+    "pytest>=9.0.2",
+    "ty>=0.0.78",
 ]
+
+[tool.ruff]
+target-version = "py310"
+extend-exclude = [
+]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "D100",     # Docstring at package level are not needed
+    "D104",     # Docstring at module level are not needed
+    "CPY001",   # License file already present at repo root
+    "D107",     # __init__ without doctring are legal because class must have docstring
+    "D203",     # keeps D211: no blank line before class docstring
+    "D213",     # keeps D212: multi-line summary on first line
+    "EM",       # error-message style is overly prescriptive
+    "TRY003",   # long exception messages are an API concern
+    "ANN401",   # DB driver objects are dynamically typed
+    "N802",     # Settings properties mirror environment variable names
+    "N818",     # exception names are part of the public API
+    "A002",     # Task have (id=...) is defined by the spec
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "SLF001",
+    "S101",     # `assert` is idiomatic in pytest
+    "D",        # tests do not need docstrings
+    "ANN",      # test annotations are optional
+    "FBT",      # boolean positional args in test helpers
+    "PLR2004",  # magic values are acceptable in assertions
+    "PLR0913",  # many-argument test helpers
+    "PT011",    # broad pytest.raises is acceptable in tests
+    "PT012",    # pytest.raises blocks may legitimately hold several statements
+    "ARG",      # unused fixture/helper args
+    "CPY001",   # tests do not carry copyright headers
+    "S608",     # SQL strings in tests are not injection vectors
+]
+
+[tool.ty.rules]
+blanket-ignore-comment = "error"
+dynamic-function-decorator-return = "error"
+missing-type-argument = "error"
+possibly-unresolved-reference = "warn"
+unsound-assignment = "error"
+unsound-return-statement = "error"
+unsound-yield = "error"
+unsupported-dynamic-base = "warn"
+
+# NOTE: the following rules are known to have a significant number of false positives,
+# which is mostly unavoidable. Enable them at your own risk!
+division-by-zero = "warn"
+possibly-missing-attribute = "warn"
+possibly-missing-import = "warn"
+
+[tool.ty.analysis]
+strict-equality-semantics = true
+strict-generic-narrowing = true

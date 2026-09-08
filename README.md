@@ -8,7 +8,7 @@
 ## Установка
 
 ```shell
-pip install pg_tasks_python
+pip install pg-tasks
 ```
 
 

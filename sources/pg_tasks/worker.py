@@ -1,4 +1,5 @@
 import logging
+import re
 import threading
 
 import psycopg
@@ -6,40 +7,60 @@ import psycopg_pool
 from frozendict import frozendict
 from psycopg.rows import TupleRow
 
+from .queries import Queries
 from .tasks import Task
-from .types import TaskFields
+
+_camel_case_re = re.compile(r"(?<!^)(?=[A-Z])")
 
 
 class WorkerThread(threading.Thread):
+    """Thread for one task type."""
+
     _task: Task
     _pool: psycopg_pool.ConnectionPool
     _logger: logging.Logger
     _notification_received: threading.Event
     _need_to_stop: threading.Event
 
-    def __init__(
+    def __init__(  # noqa: PLR0913, PLR0917
         self,
         task: Task,
         conn_pool: psycopg_pool.ConnectionPool,
-        logger: logging.Logger,
+        table: str,
+        schema: str,
+        ext_schema: str,
+        interval: float,
+        batch_size: int,
     ) -> None:
         super().__init__()
         self._task = task
         self._conn_pool = conn_pool
-        self._logger = logger
+        self._logger = logging.getLogger(f"pgtasks.{schema}.{table}")
+        self._schema = schema
+        self._table = table
+        self._queries = Queries(schema, table, ext_schema, self._logger)
         self._need_to_stop = threading.Event()
         self._notification_received = threading.Event()
+        self._interval = interval
+        self._batch_size = batch_size
 
     def awake(self) -> None:
+        """Send signal for unlock loop."""
         self._notification_received.set()
 
-    def run(self):
+    def run(self) -> None:
+        """Worker loop.
+
+        Runs infinte loop. Blocks until method .stop() are called.
+        Acquire batch of tasks, runs whem sequentially.
+        If batch are empty, wait for self.interval seconds or notify from Worker.
+        """
         while not self._need_to_stop.is_set():
             conn = None
             try:
                 conn = self._conn_pool.getconn()
-                tasks: list[TaskFields] = self._task.acquire(
-                    conn, self._task.batch_size
+                tasks = self._queries.acquire(
+                    conn, self._batch_size,
                 )
             except psycopg.OperationalError:
                 self._logger.warning("Timeout while connecting with DB")
@@ -52,9 +73,9 @@ class WorkerThread(threading.Thread):
                 self._logger.debug(
                     "No %s in queue, waiting %s secs",
                     self._task,
-                    self._task.interval,
+                    self._interval,
                 )
-                if self._notification_received.wait(self._task.interval):
+                if self._notification_received.wait(self._interval):
                     self._notification_received.clear()
                 continue
 
@@ -65,20 +86,33 @@ class WorkerThread(threading.Thread):
             )
             for task in tasks:
                 try:
-                    self._task.run(**task)
+                    self._task.run(queries=self._queries, **task)
                 except Exception:
                     self._logger.exception(
                         "%s #%s failed",
                         self._task,
-                        task['id'],
+                        task["id"],
                     )
 
-    def stop(self):
+                if self._need_to_stop.is_set():
+                    break
+
+    def stop(self) -> None:
+        """Send signal to stop thread.
+
+        Does not stop immediatly, only set threading.Event.
+        """
         self._need_to_stop.set()
         self._notification_received.set()
 
 
 class Worker:
+    """Manages tasks and threads.
+
+    Contains registry with tasks and registry with threads.
+    Start one or many thread per one task type.
+    """
+
     heartbeat_interval: float  # In seconds
 
     _conn_pool: psycopg_pool.ConnectionPool[psycopg.Connection[TupleRow]]
@@ -93,26 +127,18 @@ class Worker:
         self,
         conn_info: str | None = None,
         heartbeat_interval: float = 60.0,
-        pool: psycopg_pool.ConnectionPool | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._logger = logger or logging.getLogger("pg_tasks.worker")
 
-        assert pool or conn_info, "conn_info or pool must be provided"
-
-        if pool is not None:
-            self._conn_pool = pool
-            if self._conn_pool.kwargs is None:
-                self._conn_pool.kwargs = {"autocommit": True}
-            elif isinstance(self._conn_pool.kwargs, dict):
-                self._logger.warning("Set autocommit=False in external pool!")
-                self._conn_pool.kwargs |= {"autocommit": True}
-        else:
+        if conn_info is not None:
             self._conn_pool = psycopg_pool.ConnectionPool(
                 conn_info,
                 connection_class=psycopg.Connection[TupleRow],
                 kwargs={"autocommit": True},
             )
+        else:
+            raise ValueError("conn_info or pool must be provided")
 
         self._conn = None
 
@@ -124,47 +150,69 @@ class Worker:
         self._need_to_stop = threading.Event()
         self._running = False
 
-    def add(self, task: Task, threads_num: int = 1) -> None:
-        """Add task to worker. Start threads_num worker threads"""
+    def add(  # noqa: PLR0913
+        self,
+        schema: str,
+        table: str,
+        task: Task,
+        *,
+        threads_num: int = 1,
+        interval: float = 30.0,
+        batch_size: int = 1,
+    ) -> None:
+        """Add task to worker. Start threads_num worker threads."""
+        table = table or _camel_case_re.sub(
+            "_", self.__class__.__name__,
+        ).lower()
+        schema_table = f"{schema}.{table}"
 
         with self._registry_lock:
-            if task.schema_table in self._registry:
+            if schema_table in self._registry:
                 return
 
             threads = [
-                WorkerThread(task, self._conn_pool, self._logger)
+                WorkerThread(
+                    task=task,
+                    conn_pool=self._conn_pool,
+                    table=table,
+                    schema=schema,
+                    ext_schema="tasks",  # pgtasks are not transferrable right now
+                    interval=interval,
+                    batch_size=batch_size,
+                )
                 for _ in range(threads_num)
             ]
-            self._registry |= {task.schema_table: threads}
+            self._registry |= {schema_table: threads}
 
         if self._running:
             for thread in threads:
                 thread.start()
 
-    def remove(self, task: Task) -> None:
-        """Remove task, stop worker threads"""
+    def remove(
+        self,
+        schema: str = "tasks",
+        table: str = "",
+    ) -> None:
+        """Remove task, stop worker threads."""
+        schema_table = f"{schema}.{table}"
 
         with self._registry_lock:
             try:
-                threads = self._registry[task.schema_table]
+                threads = self._registry[schema_table]
             except KeyError:
                 return
 
-            self._registry = frozendict(
-                {
-                    key: value
-                    for key, value in self._registry.items()
-                    if key != task.schema_table
-                }
-            )
+            self._registry = frozendict({
+                key: value
+                for key, value in self._registry.items()
+                if key != schema_table
+            })
 
-        if self._running:
-            for thread in threads:
-                thread.stop()
+        for thread in threads:
+            thread.stop()
 
-    def run(self):
+    def run(self) -> None:
         """Start worker. Blocks forever."""
-
         self._running = True
 
         with self._registry_lock:
@@ -172,23 +220,21 @@ class Worker:
                 for thread in threads:
                     thread.start()
 
-        while not self._need_to_stop.is_set():
-            try:
+        try:
+            while not self._need_to_stop.is_set():
                 self._loop()
-            except KeyboardInterrupt:
-                self._close_conn()
-                self._stop_threads()
-                break
+        except KeyboardInterrupt:
+            self._close_conn()
+            self._stop_threads()
 
     # Alias
     __call__ = run
 
-    def stop(self):
+    def stop(self) -> None:
         """Send signal to stop."""
-
         self._need_to_stop.set()
 
-    def _loop(self):
+    def _loop(self) -> None:
         if not self._ensure_connect():
             return
 
@@ -225,23 +271,26 @@ class Worker:
 
         return True
 
-    def _renew_notifies(self):
+    def _renew_notifies(self) -> None:
+        if self._conn is None:
+            return
         self._notifies = self._conn.notifies(timeout=self.heartbeat_interval)
         self._logger.debug("New notifies generator created")
 
     def _ping(self) -> bool:
+        if self._conn is None:
+            return False
         try:
             self._conn.execute("SELECT 1")
             self._logger.debug("Listener connection ping successful")
-            return True
-
         except psycopg.DatabaseError:
             self._logger.debug("Listener connection ping failed")
             self._close_conn()
-
+        else:
+            return True
         return False
 
-    def _close_conn(self):
+    def _close_conn(self) -> None:
         if self._notifies is not None:
             self._notifies.close()
 
@@ -250,7 +299,7 @@ class Worker:
             self._conn = None
             self._logger.debug("Listener connection closed")
 
-    def _stop_threads(self):
+    def _stop_threads(self) -> None:
         with self._registry_lock:
             for threads in self._registry.values():
                 for thread in threads:

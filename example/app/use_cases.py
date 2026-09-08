@@ -1,32 +1,20 @@
 from dataclasses import dataclass
 from uuid import UUID
-from typing import ClassVar, Optional
 
-from classic.components import component
-from classic.scenarios import scenario
 from classic.db_tools import Engine
-from classic.operations import operation, Operation
-from pydantic import TypeAdapter
 
 
 @dataclass
 class DoSomethingParams:
-    payload: Optional[str] = None
-    trace_id: Optional[UUID] = None
+    payload: str | None = None
+    trace_id: UUID | None = None
 
 
-@component
 class DoSomething:
-    db: Engine
-    operation_: Operation
+    _db: Engine
 
-    params: DoSomethingParams = None
+    def __init__(self, db: Engine) -> None:
+        self._db = db
 
-    validator: ClassVar[
-        TypeAdapter[DoSomethingParams]
-    ] = TypeAdapter(DoSomethingParams)
-
-    @scenario
-    @operation
-    def run(self):
-        pass
+    def run(self, params: DoSomethingParams) -> None:
+        print(params)
