@@ -46,13 +46,7 @@ ignore = [
     "D104",     # Docstring at module level are not needed
     "CPY001",   # License file already present at repo root
     "D107",     # __init__ without doctring are legal because class must have docstring
-    "D203",     # keeps D211: no blank line before class docstring
-    "D213",     # keeps D212: multi-line summary on first line
-    "EM",       # error-message style is overly prescriptive
-    "TRY003",   # long exception messages are an API concern
     "ANN401",   # DB driver objects are dynamically typed
-    "N802",     # Settings properties mirror environment variable names
-    "N818",     # exception names are part of the public API
     "A002",     # Task have (id=...) is defined by the spec
 ]
 

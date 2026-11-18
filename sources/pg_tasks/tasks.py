@@ -79,3 +79,6 @@ class RetryingTask(Task):
                     queries.retry(conn, task_id=id, scheduled_to=new_schedule)
                 else:
                     queries.cancel(conn, task_id=id)
+        finally:
+            if conn is not None:
+                conn.close()

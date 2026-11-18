@@ -1,6 +1,6 @@
 import logging
-import re
 import threading
+from collections.abc import Generator
 
 import psycopg
 import psycopg_pool
@@ -10,7 +10,8 @@ from psycopg.rows import TupleRow
 from .queries import Queries
 from .tasks import Task
 
-_camel_case_re = re.compile(r"(?<!^)(?=[A-Z])")
+_CONN_INFO_REQUIRED = "conn_info or pool must be provided"
+_TABLE_REQUIRED = "table must be provided"
 
 
 class WorkerThread(threading.Thread):
@@ -117,6 +118,7 @@ class Worker:
 
     _conn_pool: psycopg_pool.ConnectionPool[psycopg.Connection[TupleRow]]
     _conn: psycopg.Connection | None
+    _notifies: Generator[psycopg.Notify, None, None] | None
     _registry: frozendict[str, list[WorkerThread]]
     _registry_lock: threading.RLock
     _logger: logging.Logger
@@ -128,7 +130,17 @@ class Worker:
         conn_info: str | None = None,
         heartbeat_interval: float = 60.0,
         logger: logging.Logger | None = None,
+        *,
+        pool_min_size: int = 2,
+        pool_max_size: int = 2,
     ) -> None:
+        """Create worker.
+
+        pool_min_size, pool_max_size - size of the connection pool shared by
+        all worker threads and the listener. The listener holds one connection
+        permanently, so for N worker threads pool_max_size should be N + 1
+        to avoid waiting for connections.
+        """
         self._logger = logger or logging.getLogger("pg_tasks.worker")
 
         if conn_info is not None:
@@ -136,11 +148,14 @@ class Worker:
                 conn_info,
                 connection_class=psycopg.Connection[TupleRow],
                 kwargs={"autocommit": True},
+                min_size=pool_min_size,
+                max_size=pool_max_size,
             )
         else:
-            raise ValueError("conn_info or pool must be provided")
+            raise ValueError(_CONN_INFO_REQUIRED)
 
         self._conn = None
+        self._notifies = None
 
         self.heartbeat_interval = heartbeat_interval
 
@@ -161,9 +176,9 @@ class Worker:
         batch_size: int = 1,
     ) -> None:
         """Add task to worker. Start threads_num worker threads."""
-        table = table or _camel_case_re.sub(
-            "_", self.__class__.__name__,
-        ).lower()
+        if not table:
+            raise ValueError(_TABLE_REQUIRED)
+
         schema_table = f"{schema}.{table}"
 
         with self._registry_lock:
@@ -238,6 +253,11 @@ class Worker:
         if not self._ensure_connect():
             return
 
+        if self._notifies is None:
+            self._renew_notifies()
+        if self._notifies is None:
+            return
+
         try:
             notify = next(self._notifies)
             self._logger.debug("Notify received - %s", notify.payload)
@@ -293,6 +313,7 @@ class Worker:
     def _close_conn(self) -> None:
         if self._notifies is not None:
             self._notifies.close()
+            self._notifies = None
 
         if self._conn is not None:
             self._conn.close()
